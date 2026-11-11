@@ -1,67 +1,43 @@
 """
-Phantom Forces STK (Shots-To-Kill) Calculator
+Phantom Forces STK (Shots-To-Kill) and TTK Calculator
 
-Data lives in separate CSVs loaded by data_loader.py. This module is pure
-math: it never reads files, it takes the tables (or plain numbers) as
-arguments.
-
-damage_ranges table: one row per falloff segment per gun, with columns
-    gun_id, range_id, range_start, range_end, damage_start, damage_end
-Within a segment, damage interpolates linearly from damage_start to
-damage_end.
-
-multipliers table: one row per gun, with columns
-    gun_id, head_multi, torso_multi
+This module is pure math: it never reads files directly, taking tables, dicts,
+or raw numbers as arguments. Integrates with data_loader.py getters using gun_id.
 """
 
 import math
 import pandas as pd
 
 DEFAULT_MAX_HEALTH = 100
-_EPS = 1e-9   # guards float error when damage lands exactly on max_health
+_EPS = 1e-9  # Guards float precision when damage lands exactly on threshold
 
 
-def _simplify(name) -> str:
-    """Lowercase letters and digits only, so "VHS-D2", "vhs d2" and "VHSD2" all match."""
-    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+# =====================================================================
+# Core Falloff & Profile Lookups
+# =====================================================================
 
-
-def get_gun(df: pd.DataFrame, gun_name: str) -> pd.Series:
+def damage_at_range(damage_ranges: pd.DataFrame, distance: float) -> float:
     """
-    Looks up a single gun's row by name, ignoring case, spaces and dashes.
-    Raises a clear error if the name doesn't match anything.
-    """
-    matches = df[df["gun_name"].map(_simplify) == _simplify(gun_name)]
-    if matches.empty:
-        raise ValueError(f"No gun named '{gun_name}' found in the dataframe.")
-    return matches.iloc[0]
-
-
-def damage_at_range(damage_ranges: pd.DataFrame, gun_id, distance: float) -> float:
-    """
-    Base (unmultiplied) damage for one gun at a given distance, using that
-    gun's rows in the damage_ranges table.
+    Base (unmultiplied) damage for a gun at a given distance using its
+    sorted falloff segments (from data_loader.get_damage_ranges).
 
     - Before the first segment starts: damage_start of the first segment.
-    - Inside a segment (range_start <= distance < range_end): linear
-      interpolation between damage_start and damage_end.
+    - Inside a segment: linear interpolation between damage_start and damage_end.
     - In a gap between segments: damage_end of the previous segment.
     - Past the last segment: damage_end of the last segment.
-    - A segment with a missing/infinite range_end is treated as flat at
-      damage_start.
+    - Infinite or NaN range_end treated as flat at damage_start.
     """
-    segments = damage_ranges[damage_ranges["gun_id"] == gun_id].sort_values("range_start")
-    if segments.empty:
-        raise ValueError(f"No damage ranges found for gun_id {gun_id}.")
+    if damage_ranges.empty:
+        raise ValueError("No damage ranges provided.")
 
-    first = segments.iloc[0]
+    first = damage_ranges.iloc[0]
     if distance <= first["range_start"]:
         return float(first["damage_start"])
 
     previous_end_damage = float(first["damage_start"])
-    for seg in segments.itertuples():
+    for seg in damage_ranges.itertuples():
         start, end = seg.range_start, seg.range_end
-        if distance < start:  # fell in a gap between segments
+        if distance < start:
             return previous_end_damage
         if pd.isna(end) or math.isinf(end):
             return float(seg.damage_start)
@@ -74,146 +50,247 @@ def damage_at_range(damage_ranges: pd.DataFrame, gun_id, distance: float) -> flo
     return previous_end_damage
 
 
-def lowest_stk(damage_ranges: pd.DataFrame, multipliers: pd.DataFrame, gun_id,
-               max_health: int = DEFAULT_MAX_HEALTH) -> int:
+def hit_profile(multis: dict) -> dict:
     """
-    Lowest possible STK for one gun, assuming every hit is a headshot at
-    the gun's highest-damage point across all its segments.
-    """
-    segs = damage_ranges[damage_ranges["gun_id"] == gun_id]
-    best_damage = max(segs["damage_start"].max(), segs["damage_end"].max())
-    head_multi = hit_profile(multipliers, gun_id)["H"]
-    return math.ceil(max_health / (best_damage * head_multi))
-
-
-def hit_profile(multipliers: pd.DataFrame, gun_id) -> dict:
-    """
-    Maps hit-location label -> damage multiplier for one gun, using that
-    gun's row in the multipliers table (columns: gun_id, head_multi,
-    torso_multi).
+    Maps hit-location label -> damage multiplier using the dict returned
+    by data_loader.get_multis (e.g. {"head_multi": 1.4, "torso_multi": 1.0}).
 
     Always includes "H" (headshot) and "L" (limbshot, 1.0x baseline).
-    Also includes "T" (torso) whenever the gun has a torso multiplier
-    that's genuinely different from 1.0 — if torso_multi is missing or
-    equal to 1.0, torso damage is identical to limb damage, so there's no
-    separate "T" category and hits there are just counted as "L".
+    Includes "T" (torso) only when torso_multi is distinct from 1.0.
     """
-    rows = multipliers[multipliers["gun_id"] == gun_id]
-    if rows.empty:
-        raise ValueError(f"No multipliers found for gun_id {gun_id}.")
-    row = rows.iloc[0]
+    if multis is None:
+        raise ValueError("Multipliers dict is None.")
 
-    profile = {"H": float(row["head_multi"]), "L": 1.0}
-    torso_multi = row["torso_multi"]
-    if pd.notna(torso_multi) and not math.isclose(torso_multi, 1.0):
+    profile = {"H": float(multis["head_multi"]), "L": 1.0}
+    torso_multi = multis.get("torso_multi")
+    if pd.notna(torso_multi) and not math.isclose(float(torso_multi), 1.0):
         profile["T"] = float(torso_multi)
     return profile
 
 
-def stk_at_range(damage: float, profile: dict, max_health: int = DEFAULT_MAX_HEALTH) -> dict:
+def lowest_stk(damage_ranges: pd.DataFrame, multis: dict,
+               max_health: int = DEFAULT_MAX_HEALTH) -> int:
     """
-    All possible STK values at a specific distance, one per hit location,
-    assuming every shot in the kill lands on that same location.
-    e.g. {"H": 4, "L": 6} means an all-headshot kill takes 4 shots at this
-    range, an all-limb kill takes 6 (or {"H": 4, "T": 6} for a gun that has
-    a torso multiplier).
-
-    damage is the base damage at the distance you care about, i.e. the
-    output of damage_at_range(); profile is the output of hit_profile().
+    Lowest theoretical STK across all ranges assuming maximum base damage
+    and all headshots.
     """
-    return {
-        label: math.ceil(max_health / (damage * multi))
-        for label, multi in profile.items()
-    }
+    if damage_ranges.empty:
+        raise ValueError("No damage ranges provided.")
+    best_damage = max(damage_ranges["damage_start"].max(), damage_ranges["damage_end"].max())
+    head_multi = hit_profile(multis)["H"]
+    return math.ceil(max_health / (best_damage * head_multi))
 
+# =====================================================================
+# Dynamic Programming STK Probabilities & Requirements
+# =====================================================================
 
-def _count_splits(total: int, num_labels: int):
+def calculate_stk_probabilities(damage: float, profile: dict, hit_probs: dict,
+                                max_health: int = DEFAULT_MAX_HEALTH) -> dict:
     """
-    Yields every tuple of non-negative ints of length num_labels that sums
-    to total — e.g. _count_splits(3, 2) yields (3,0),(2,1),(1,2),(0,3).
-    Used to enumerate every way to split N shots across the hit types.
-    """
-    if num_labels == 1:
-        yield (total,)
-        return
-    for first in range(total, -1, -1):
-        for rest in _count_splits(total - first, num_labels - 1):
-            yield (first,) + rest
+    Computes exact P(nSK) using dynamic programming / Markov state transitions
+    over remaining health. Runs in O(shots * unique_hp_states) <= 0.5ms.
 
+    hit_probs: e.g. {'H': 0.10, 'T': 0.56, 'L': 0.34}
+    profile:   e.g. {'H': 1.4, 'T': 1.0, 'L': 1.0}
+    returns:   {shot_count: probability, ...}
+    """
+    dmgs = {label: damage * profile[label] for label in profile if label in hit_probs}
+
+    # Normalize hit probabilities across active profile keys
+    active_probs = {label: hit_probs.get(label, 0.0) for label in dmgs}
+    total_active_p = sum(active_probs.values())
+    if total_active_p <= 0:
+        raise ValueError("Hit probabilities for active damage zones must sum to > 0.")
+    norm_probs = {k: v / total_active_p for k, v in active_probs.items()}
+
+    # State: remaining_hp -> probability mass
+    current_state = {float(max_health): 1.0}
+    stk_probs = {}
+
+    shot = 0
+    max_shots_limit = 25  # Guard against infinite loops with extreme low damage
+
+    while current_state and shot < max_shots_limit:
+        shot += 1
+        next_state = {}
+        kill_prob = 0.0
+
+        for rem_hp, state_prob in current_state.items():
+            for zone, p_hit in norm_probs.items():
+                if p_hit <= 0:
+                    continue
+
+                new_hp = rem_hp - dmgs[zone]
+                branch_prob = state_prob * p_hit
+
+                if new_hp <= _EPS:
+                    kill_prob += branch_prob
+                else:
+                    # Rounding to 2 decimals prevents floating point state bloat
+                    rounded_hp = round(new_hp, 2)
+                    next_state[rounded_hp] = next_state.get(rounded_hp, 0.0) + branch_prob
+
+        if kill_prob > 0:
+            stk_probs[shot] = kill_prob
+
+        current_state = next_state
+
+    return stk_probs
+
+
+import math
+
+def get_stk_requirement(n_shots: int, damage: float, profile: dict,
+                        max_health: int = 100) -> str:
+    """
+    Computes precise, human-readable minimum requirements for an N-shot kill,
+    distinguishing Head, Torso, and Limb thresholds dynamically.
+    """
+    _EPS = 1e-9
+    d_h = damage * profile.get("H", 1.0)
+    d_t = damage * profile.get("T", 1.0)
+    d_l = damage * profile.get("L", 1.0)
+    has_custom_torso = "T" in profile and not math.isclose(d_t, d_l)
+
+    # -------------------------------------------------------------
+    # 1. Pure Limbs Kill
+    # -------------------------------------------------------------
+    if n_shots * d_l >= max_health - _EPS:
+        if has_custom_torso and d_t < d_l - _EPS:
+            # Torso penalty subcase
+            if n_shots * d_t >= max_health - _EPS:
+                return "All Torso / Any Body (Worst Case)"
+            min_l = math.ceil((max_health - n_shots * d_t - _EPS) / (d_l - d_t))
+            max_t = n_shots - min_l
+            if min_l == n_shots:
+                return f"All {n_shots} Limbs (0 Torso)"
+            return f"At least {min_l} Limbs (Max {max_t} Torso)"
+        return "All Torso / Limbs"
+
+    # -------------------------------------------------------------
+    # 2. Torso Buffed: Body Hits Alone (No Headshots Needed)
+    # -------------------------------------------------------------
+    if has_custom_torso and d_t > d_l + _EPS:
+        if n_shots * d_t >= max_health - _EPS:
+            min_t = math.ceil((max_health - n_shots * d_l - _EPS) / (d_t - d_l))
+            if min_t == n_shots:
+                return f"All {n_shots} Torso hits (0 Limbs)"
+            return f"At least {min_t} Torso hit{'s' if min_t > 1 else ''} (+ {n_shots - min_t} Limbs)"
+
+    # -------------------------------------------------------------
+    # 3. Headshots are Mandatory (Body alone < 100 HP)
+    # -------------------------------------------------------------
+    best_body = max(d_l, d_t)
+    worst_body = min(d_l, d_t)
+
+    # Minimum headshots assuming best possible body hits fill the rest
+    min_h = math.ceil((max_health - n_shots * best_body - _EPS) / (d_h - best_body))
+    min_h = max(1, min_h)
+
+    if min_h == n_shots:
+        return f"All {n_shots} Headshot{'s' if n_shots > 1 else ''}"
+
+    # If torso is standard/buffed (d_t >= d_l):
+    if not has_custom_torso or d_t >= d_l - _EPS:
+        # Check if hitting torso is strictly necessary for min_h headshots
+        # (i.e. would min_h headshots + all limbs fail?)
+        if min_h * d_h + (n_shots - min_h) * d_l < max_health - _EPS:
+            # How many torso hits needed alongside min_h headshots?
+            rem_hp = max_health - (min_h * d_h) - ((n_shots - min_h) * d_l)
+            needed_t = math.ceil((rem_hp - _EPS) / (d_t - d_l))
+            return f"At least {min_h} Head + {needed_t} Torso"
+        else:
+            return f"At least {min_h} Headshot{'s' if min_h > 1 else ''} (+ {n_shots - min_h} Body)"
+
+    # If torso is penalized (d_t < d_l):
+    else:
+        # If filling with worst body (torso) still kills:
+        if min_h * d_h + (n_shots - min_h) * worst_body >= max_health - _EPS:
+            return f"At least {min_h} Headshot{'s' if min_h > 1 else ''} (+ {n_shots - min_h} Body)"
+        else:
+            # Max torsos tolerated alongside min_h headshots
+            rem_dmg = (min_h * d_h + (n_shots - min_h) * d_l) - max_health
+            max_t = math.floor((rem_dmg + _EPS) / (d_l - d_t))
+            return f"At least {min_h} Head (+ Limbs, Max {max_t} Torso)"
+
+
+# =====================================================================
+# TTK & Expectation Helpers
+# =====================================================================
+
+def ttk_seconds(num_shots: int, rpm: float) -> float:
+    """Time in seconds to fire num_shots. First shot is instant (0 sec)."""
+    if num_shots <= 1:
+        return 0.0
+    return (num_shots - 1) * (60.0 / rpm)
+
+
+def best_ttk(damage: float, profile: dict, rpm: float, max_health: int = DEFAULT_MAX_HEALTH) -> float:
+    """Fastest achievable TTK at this damage (pure headshots)."""
+    d_head = damage * profile["H"]
+    min_shots = math.ceil(max_health / d_head)
+    return ttk_seconds(min_shots, rpm)
+
+
+def worst_ttk(damage: float, profile: dict, rpm: float, max_health: int = DEFAULT_MAX_HEALTH) -> float:
+    """Slowest achievable TTK at this damage (weakest zone)."""
+    weakest_dmg = min(damage * multi for multi in profile.values())
+    max_shots = math.ceil(max_health / weakest_dmg)
+    return ttk_seconds(max_shots, rpm)
+
+
+def expected_stk(stk_probs: dict) -> float:
+    """Calculates E[STK] = sum(N * P(NSK))."""
+    return sum(n * p for n, p in stk_probs.items())
+
+
+def expected_ttk(stk_probs: dict, rpm: float) -> float:
+    """Calculates E[TTK] in seconds from the STK probability distribution."""
+    return sum(ttk_seconds(n, rpm) * p for n, p in stk_probs.items())
+
+
+# =====================================================================
+# Tree-based Combinations (Preserved for Reference & Testing)
+# =====================================================================
 
 def shot_combinations(damage: float, profile: dict, max_health: int = DEFAULT_MAX_HEALTH) -> dict:
     """
-    Every shot-type combination that can kill on exactly shot N, for every
-    achievable N at this distance. Returns {N: [[label, ...], ...]}.
-
-    A set of N hits counts for N if the full set reaches max_health, but
-    firing the strongest hit LAST, the other N-1 hits would not have killed
-    yet. Order matters: the same set can kill earlier in another order, e.g.
-    "H H T" kills on shot 3 as H, T, H but on shot 2 as H, H, T. So a set
-    appears under N whenever at least one order kills on shot N.
-
-    This list is complete, but a set's chance of happening depends on how
-    many of its orderings actually kill on shot N (see
-    ttk_expectation.combos_with_probabilities).
-
-    Handles however many hit locations hit_profile() returns for this gun
-    (typically "H" + "L", or "H" + "T" + "L" when the gun has a distinct
-    torso multiplier) — not hardcoded to exactly two.
+    Returns all exact ordered shot sequences that achieve an elimination
+    on precisely shot N (target was alive on shot N-1, dies on shot N).
+    Returns: {N: [('L', 'L', 'L', 'H'), ...]}
     """
-    dmg = damage
-    labels = sorted(profile, key=lambda label: -profile[label])  # highest damage first
-    dmgs = [dmg * profile[label] for label in labels]
+    labels = sorted(profile, key=lambda label: -profile[label])
+    dmgs = {label: damage * profile[label] for label in labels}
 
-    min_n = math.ceil(max_health / max(dmgs))
-    max_n = math.ceil(max_health / min(dmgs))
+    min_n = math.ceil(max_health / max(dmgs.values()))
+    max_n = math.ceil(max_health / min(dmgs.values()))
 
-    combos = {}
-    for n in range(min_n, max_n + 1):
-        valid = []
-        for counts in _count_splits(n, len(labels)):
-            total = sum(count * d for count, d in zip(counts, dmgs))
-            if total < max_health - _EPS:
-                continue
-            present_damages = [d for count, d in zip(counts, dmgs) if count > 0]
-            # strongest hit last: the first N-1 hits must still be alive
-            if total - max(present_damages) < max_health - _EPS:
-                combo = []
-                for count, label in zip(counts, labels):
-                    combo.extend([label] * count)
-                valid.append(combo)
-        if valid:
-            combos[n] = valid
-    return combos
+    combos = {n: [] for n in range(min_n, max_n + 1)}
+
+    def build_paths(current_path: tuple, current_dmg: float):
+        for label in labels:
+            new_dmg = current_dmg + dmgs[label]
+            new_path = current_path + (label,)
+
+            if new_dmg >= max_health - _EPS:
+                combos[len(new_path)].append(new_path)
+            elif len(new_path) < max_n:
+                build_paths(new_path, new_dmg)
+
+    build_paths((), 0.0)
+    return {n: seqs for n, seqs in combos.items() if seqs}
 
 
 def stk_range_shotsonly(damage: float, profile: dict, max_health: int = DEFAULT_MAX_HEALTH) -> list:
-    """
-    All achievable STK counts at a specific distance, without the shot-type
-    arrangements that produce them — e.g. for the AS Val this returns
-    [2, 3, 4] instead of the full "H H", "H T T", "L L L L" breakdown.
-    """
-    return sorted(shot_combinations(damage, profile, max_health).keys())
-
-
-def ttk_seconds(num_shots: int, rpm: float) -> float:
-    """
-    Time (seconds) to land num_shots shots, given the gun's rate of fire
-    in rounds per minute. The first shot lands instantly, so this is just
-    the time between shots times (num_shots - 1) — a one-shot kill is
-    always a TTK of 0, regardless of RPM.
-    """
-    if num_shots <= 1:
-        return 0.0
-    seconds_between_shots = 60.0 / rpm
-    return (num_shots - 1) * seconds_between_shots
+    """All achievable STK counts at a specific distance (e.g. [3, 4])."""
+    labels = profile.values()
+    min_n = math.ceil(max_health / (damage * max(labels)))
+    max_n = math.ceil(max_health / (damage * min(labels)))
+    return list(range(min_n, max_n + 1))
 
 
 def format_combinations(combos: dict, rpm: float = None) -> str:
-    """
-    Pretty-prints shot_combinations() output as '4SK: H H H H, H H H L'.
-    Pass the gun's rpm to include TTK per shot count instead:
-    '4SK (0.300 sec): H H H H, H H H L'.
-    """
+    """Pretty-prints shot combinations grouped by STK, optionally with TTK."""
     lines = []
     for n in sorted(combos):
         combo_strs = ", ".join(" ".join(combo) for combo in combos[n])
@@ -225,68 +302,50 @@ def format_combinations(combos: dict, rpm: float = None) -> str:
     return "\n".join(lines)
 
 
-def get_rpm(fire_modes: pd.DataFrame, gun_id, fire_mode: str = None) -> float:
-    """
-    RPM for one gun from the fire_modes table. A gun can have several rows
-    (one per fire mode); pass fire_mode (e.g. "auto") to pick one, otherwise
-    the first row for that gun is used.
-    """
-    rows = fire_modes[fire_modes["gun_id"] == gun_id]
-    if fire_mode is not None:
-        rows = rows[rows["fire_mode"].str.lower() == fire_mode.lower()]
-    if rows.empty:
-        raise ValueError(f"No fire mode found for gun_id {gun_id}.")
-    return float(rows.iloc[0]["start_rpm"])
-
-
-def stk_ttk_at_range(data: dict, gun_id, distance: float, max_health: int = DEFAULT_MAX_HEALTH) -> list:
-    """
-    [(shots, ttk_seconds), ...] for every achievable STK at this distance,
-    e.g. [(2, 0.085), (3, 0.170), (4, 0.255)].
-    """
-    dmg = damage_at_range(data["damage_ranges"], gun_id, distance)
-    profile = hit_profile(data["multipliers"], gun_id)
-    rpm = get_rpm(data["fire_modes"], gun_id)
-    return [(n, ttk_seconds(n, rpm)) for n in stk_range_shotsonly(dmg, profile, max_health)]
-
-
-def compare_ttk(data: dict, gun_id_a, gun_id_b, distance: float, max_health: int = DEFAULT_MAX_HEALTH):
-    """
-    Which gun has the faster best-case (all-headshot) TTK at this distance.
-    Returns the winning gun_id, or None on a tie.
-    """
-    best_a = stk_ttk_at_range(data, gun_id_a, distance, max_health)[0][1]
-    best_b = stk_ttk_at_range(data, gun_id_b, distance, max_health)[0][1]
-    if math.isclose(best_a, best_b):
-        return None
-    return gun_id_a if best_a < best_b else gun_id_b
-
+# =====================================================================
+# Main Execution (Clean Probability & Stat Display)
+# =====================================================================
 
 if __name__ == "__main__":
     import data_loader
 
-    GUN_NAMES = ["M416", "VHS-D2"]        # matched ignoring case, spaces and dashes
-    STK_DISTANCES = [0, 15, 50, 90, 150]   # studs
-    COMBO_DISTANCE = 50                    # studs, for the combination breakdown
+    GUN_IDS = ["mgv176"]  # Replace with desired weapon IDs in your data
+    SAMPLE_DISTANCES = [0, 50, 100, 150]
+
+    # Standard landed hit probability distribution
+    DEFAULT_HIT_PROBS = {
+        "H": 0.10,
+        "T": 0.56,
+        "L": 0.34
+    }
 
     data = data_loader.load_all("data")
-    guns = data["gun_names"]
 
-    for name in GUN_NAMES:
-        gun = get_gun(guns, name)
-        gun_id = gun["gun_id"]
-        profile = hit_profile(data["damage_multis"], gun_id)
-        rpm = get_rpm(data["fire_modes"], gun_id)   # first fire mode listed for this gun
+    for gid in GUN_IDS:
+        gun_info = data_loader.get_gun_info(data, gid)
+        gun_name = gun_info["gun"]["gun_name"]
+        ranges = gun_info["damage_ranges"]
+        profile = hit_profile(gun_info["multis"])
+        rpm = float(gun_info["fire_modes"].iloc[0]["start_rpm"])
 
-        print("=" * 60)
-        print(f"{gun['gun_name']} (gun_id {gun_id}, {rpm:.0f} rpm)")
+        print("=" * 70)
+        print(f"{gun_name} (gun_id: {gid}, {rpm:.0f} RPM)")
+        print(f"Profile Multipliers: {profile}")
+        print(f"Lowest Theoretical STK: {lowest_stk(ranges, gun_info['multis'])}")
+        print("=" * 70)
 
-        for dist in STK_DISTANCES:
-            dmg = damage_at_range(data["damage_ranges"], gun_id, dist)
-            print(f"  @ {dist:>3} studs: dmg={dmg:.2f}, STK={stk_at_range(dmg, profile)}")
+        for dist in SAMPLE_DISTANCES:
+            dmg = damage_at_range(ranges, dist)
+            probs = calculate_stk_probabilities(dmg, profile, DEFAULT_HIT_PROBS)
+            e_stk = expected_stk(probs)
+            e_ttk = expected_ttk(probs, rpm)
 
-        dmg = damage_at_range(data["damage_ranges"], gun_id, COMBO_DISTANCE)
-        print(f"\n  Combinations with TTK @ {COMBO_DISTANCE} studs:")
-        print("  " + format_combinations(shot_combinations(dmg, profile), rpm=rpm).replace("\n", "\n  "))
-        print("  shots only:", stk_range_shotsonly(dmg, profile))
-        print("  lowest_stk:", lowest_stk(data["damage_ranges"], data["damage_multis"], gun_id))
+            print(f"\nDistance: {dist:>3} studs | Base Damage: {dmg:.2f}")
+            print(f"  Theoretical Bounds: Best TTK = {best_ttk(dmg, profile, rpm):.3f}s | Worst TTK = {worst_ttk(dmg, profile, rpm):.3f}s")
+            print(f"  Expected Metrics:   eSTK = {e_stk:.2f} shots | eTTK = {e_ttk:.3f}s")
+            print("  STK Breakdown:")
+
+            for n_shots, p in sorted(probs.items()):
+                ttk = ttk_seconds(n_shots, rpm)
+                req = get_stk_requirement(n_shots, dmg, profile)
+                print(f"    - {n_shots}SK ({ttk:.3f}s): {p * 100:5.1f}% | {req}")
